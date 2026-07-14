@@ -1,106 +1,111 @@
-# ⚾ Bullpen Trainer
+# BullGuru
 
-AI-powered bullpen training app for young pitchers. Get real-time pitch recommendations based on professional strikeout sequences.
+AI bullpen coaching app for pitchers and coaches. Recommends the next **pitch type + location** from MLB Statcast outcomes, then runs as a clean web session board you can demo live.
 
-## Features
+## Why this project stands out
 
-- 🤖 **AI Recommendations**: Learn from thousands of successful strikeout sequences
-- 📊 **Real-time Coaching**: Get pitch suggestions based on count and situation
-- 🎯 **Visual Strike Zone**: Interactive zone selection
-- 📱 **Mobile-Friendly**: Works on any device
-- ☁️ **Vercel Ready**: Deploy instantly to Vercel
+- **Real Statcast data** via `pybaseball` (pitch tracking, not toy CSV samples)
+- **Outcome-aware labels** (whiff / called strike / putaway / weak contact) instead of strikeout-only bias
+- **Batter-specific strike zones** using `sz_top` / `sz_bot`
+- **HistGradientBoostingClassifier** trained on count, matchup, previous pitch, and location features
+- **Coach-facing UI** with call sheet, zone board, arsenal setup, and session stats
 
-## Quick Start
+## Quick start
 
-### 1. Collect Data (Optional - if you need fresh data)
-
-If you need to collect new strikeout data:
+### 1) Optional: collect fresher data
 
 ```bash
 conda activate baseball-site
 pip install -r requirements_data_collection.txt
-python collect_strikeout_data.py
+
+# Fast demo dataset (~3 weeks)
+python collect_pitch_data.py --quick
+
+# Or a broader competitive-pitch sample
+python collect_pitch_data.py --start 2024-06-01 --end 2024-09-30
 ```
 
-This will fetch all strikeout at-bats from 2019-2024 and save to `strikeout_pitches_2019_2024.parquet`.
+If you skip collection, training falls back to `strikeout_pitches_2019_2024.parquet`.
 
-**Note:** This takes a long time (hours) as it fetches data from multiple seasons. You can skip this if you already have the parquet file.
-
-### 2. Train the Model
-
-After data collection is complete:
+### 2) Train the model
 
 ```bash
-conda activate baseball-site
 python train_model.py
 ```
 
-Or use the batch file:
-```bash
-train_model_after_data.bat
-```
+Writes `public/model_data.json` with:
 
-This creates `public/model_data.json` with the trained patterns.
+- holdout accuracy / ROC-AUC
+- feature importance
+- precomputed recommendation table for serverless inference
 
-**Enhanced Features:**
-- **Diverse First Pitches**: Ensures 3-5 different pitch types for the first pitch
-- **Reactive Recommendations**: Avoids repetitive suggestions, adapts to pitch history
-- **Strategic Selection**: Considers count situation (ahead/behind/even)
-- **Multiple Pattern Sources**: Uses sequence, count, and matchup patterns for better recommendations
-
-### 2. Install Dependencies
+### 3) Run the web app
 
 ```bash
 npm install
-```
-
-### 3. Run Locally
-
-```bash
 npm run dev
 ```
 
-Visit `http://localhost:3000`
+Open [http://localhost:3000](http://localhost:3000).
 
-### 4. Deploy to Vercel
+Windows helpers:
+
+- `setup_and_run.bat`
+- `train_model_after_data.bat`
+
+## How the model works
+
+1. **Collect** Statcast pitches and label pitcher-favorable results
+2. **Train** `HistGradientBoostingClassifier` to estimate success probability for a pitch/zone in context
+3. **Export** top recommendations for common game-states (`matchup | count | previous pitch`)
+4. **Serve** those recommendations from Next.js API routes (`/api/start`, `/api/pitch`)
+
+Context features include:
+
+- balls / strikes / pitch number
+- batter stance & pitcher hand
+- previous pitch type
+- zone / in-zone flag
+- release speed prior by pitch type
+
+## Project structure
+
+```
+├── collect_pitch_data.py     # Statcast collection + outcome labels
+├── collect_strikeout_data.py # Legacy strikeout-only collector
+├── train_model.py            # Gradient boosting trainer + JSON export
+├── lib/recommend.js          # Shared recommendation engine for APIs
+├── pages/
+│   ├── index.js              # Coach session UI
+│   └── api/
+│       ├── start.js
+│       └── pitch.js
+└── public/model_data.json    # Trained artifact
+```
+
+## Recruiter demo script (2 minutes)
+
+1. Open the setup screen and show arsenal + matchup controls
+2. Start a session and point out the **Primary Look** + confidence
+3. Click a recommended zone (gold outline), submit a whiff/foul/ball
+4. Show how the next call changes with count and previous pitch
+5. Mention ROC-AUC / training rows from the call sheet badge and README metrics
+
+## Deploy
 
 ```bash
-npm install -g vercel
+npm i -g vercel
 vercel
 ```
 
-Or connect your GitHub repo to Vercel for automatic deployments.
-
-## Project Structure
-
-```
-├── pages/
-│   ├── index.js          # Main training interface
-│   └── api/
-│       ├── start.js      # Start new session
-│       └── pitch.js      # Submit pitch & get recommendations
-├── public/
-│   └── model_data.json   # Trained model (generated)
-├── train_model.py        # Model training script
-└── package.json          # Dependencies
-```
-
-## How It Works
-
-1. **Training**: Analyzes strikeout sequences from MLB data to learn optimal pitch patterns
-2. **Recommendations**: Suggests pitches based on:
-   - Current count (balls/strikes)
-   - Pitch sequence
-   - Batter/pitcher matchup
-3. **Learning**: Young pitchers practice with AI guidance, learning what works in different situations
+See `DEPLOY.md` for details.
 
 ## Requirements
 
 - Node.js 18+
-- Python 3.9+ (for training)
-- pandas, numpy (for training)
+- Python 3.9+
+- Packages in `requirements_data_collection.txt`
 
 ## License
 
-Educational use only.
-
+Educational use only. Statcast data belongs to MLB Advanced Media.

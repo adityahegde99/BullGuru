@@ -1,177 +1,498 @@
 """
-Train a lightweight ML model for pitch recommendations.
-This creates a model optimized for Vercel serverless functions.
-Enhanced to remove pitch bias and find optimal locations.
+Train BullGuru pitch recommendation model.
+
+Uses HistGradientBoostingClassifier on Statcast pitch outcomes, then exports
+a serverless-friendly recommendation lookup for the Next.js app.
+
+Looks for datasets in this order:
+  1) pitch_training_data.parquet  (preferred, competitive-pitch labels)
+  2) strikeout_pitches_2019_2024.parquet  (legacy fallback)
 """
-import numpy as np
-import pandas as pd
+from __future__ import annotations
+
 import json
-from collections import defaultdict, Counter
-from sklearn.preprocessing import LabelEncoder
 import os
 
-print("="*60)
-print("TRAINING BULLPEN TRAINING MODEL")
-print("Enhanced for Diverse, Unbiased Recommendations")
-print("="*60)
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import accuracy_score, roc_auc_score
+from sklearn.model_selection import train_test_split
 
-# Load data
-print("\nLoading strikeout pitches data...")
-df = pd.read_parquet("strikeout_pitches_2019_2024.parquet")
-print(f"Loaded {len(df):,} pitches")
 
-# Clean data
-required_cols = ['pitch_type', 'description', 'stand', 'p_throws', 'type', 
-                 'balls', 'strikes', 'pitch_number', 'zone']
-df = df.dropna(subset=required_cols)
-df['pitch_number'] = pd.to_numeric(df['pitch_number'], errors='coerce').fillna(1).astype(int)
-df['zone'] = df['zone'].astype(int)
-
-print(f"After cleaning: {len(df):,} pitches")
-
-# Create encoders
-le_pitch = LabelEncoder()
-le_pitch.fit(df['pitch_type'])
-
-le_desc = LabelEncoder()
-le_desc.fit(df['description'])
-
-# Calculate pitch type frequencies for normalization
-print("\nCalculating pitch type frequencies for bias removal...")
-pitch_type_counts = df['pitch_type'].value_counts().to_dict()
-total_pitches = len(df)
-pitch_type_freq = {pt: count / total_pitches for pt, count in pitch_type_counts.items()}
-print(f"Pitch type distribution:")
-for pt, count in sorted(pitch_type_counts.items(), key=lambda x: x[1], reverse=True)[:10]:
-    freq = pitch_type_freq.get(pt, 0)
-    print(f"  {pt}: {count:,} ({freq*100:.1f}%)")
-
-# Build recommendation patterns from successful sequences
-print("\nAnalyzing successful pitch sequences...")
-success_patterns = defaultdict(lambda: defaultdict(int))
-
-# First pitch patterns - track by pitch type and find optimal zones
-first_pitch_by_type = defaultdict(lambda: defaultdict(int))  # pitch_type -> zone -> count
-first_pitch_patterns = defaultdict(lambda: Counter())
-
-# Optimal zones for each pitch type (where they're most effective)
-optimal_zones_by_pitch = defaultdict(lambda: defaultdict(float))  # pitch_type -> zone -> effectiveness_score
-
-# Count patterns by situation for fallback
-count_patterns = defaultdict(lambda: defaultdict(int))
-matchup_patterns = defaultdict(lambda: defaultdict(int))
-
-grouped = df.groupby(['game_date', 'pitcher', 'at_bat_number'])
-
-atbat_count = 0
-for _, atbat in grouped:
-    atbat = atbat.sort_values('pitch_number')
-    if len(atbat) < 1:
-        continue
-    
-    atbat_count += 1
-    
-    for i, row in atbat.iterrows():
-        count_key = f"{int(row['balls'])}-{int(row['strikes'])}"
-        matchup_key = f"{row['stand']}-{row['p_throws']}"
-        pitch_num = int(row['pitch_number'])
-        pitch_type = row['pitch_type']
-        zone = int(row['zone'])
-        pitch_zone = f"{pitch_type}-{zone}"
-        
-        # First pitch patterns - track by pitch type for optimal zone finding
-        if pitch_num == 1:
-            first_pitch_context = f"{matchup_key}|{count_key}"
-            first_pitch_patterns[first_pitch_context][pitch_zone] += 1
-            first_pitch_by_type[pitch_type][zone] += 1
-        
-        # Build context for sequence-based patterns
-        if pitch_num > 1:
-            prev_pitches = atbat[atbat['pitch_number'] < pitch_num]['pitch_type'].tolist()
-            sequence_key = '-'.join(prev_pitches[-2:])
-        else:
-            sequence_key = 'first'
-        
-        context_key = f"{matchup_key}|{count_key}|{sequence_key}|p{pitch_num}"
-        success_patterns[context_key][pitch_zone] += 1
-        
-        # Store count and matchup patterns for fallbacks
-        count_patterns[count_key][pitch_zone] += 1
-        matchup_patterns[matchup_key][pitch_zone] += 1
-
-print(f"Processed {atbat_count:,} strikeout at-bats")
-print(f"Created {len(success_patterns):,} context patterns")
-print(f"Created {len(first_pitch_patterns):,} first pitch patterns")
-
-# Calculate optimal zones for each pitch type (normalized by frequency)
-print("\nCalculating optimal zones for each pitch type...")
-for pitch_type, zone_counts in first_pitch_by_type.items():
-    total_for_pitch = sum(zone_counts.values())
-    if total_for_pitch > 0:
-        # Calculate effectiveness: normalized by pitch frequency to remove bias
-        base_freq = pitch_type_freq.get(pitch_type, 0.01)  # Avoid division by zero
-        for zone, count in zone_counts.items():
-            # Effectiveness = (usage in successful sequences) / (overall frequency)
-            # Higher score = more effective relative to how common the pitch is
-            effectiveness = (count / total_for_pitch) / max(base_freq, 0.01)
-            optimal_zones_by_pitch[pitch_type][zone] = effectiveness
-
-# Convert to JSON-serializable format
-patterns_dict = {}
-for context, pitches in success_patterns.items():
-    patterns_dict[context] = {k: int(v) for k, v in dict(pitches).items()}
-
-# Convert first pitch patterns
-first_pitch_dict = {}
-for context, counter in first_pitch_patterns.items():
-    first_pitch_dict[context] = {k: int(v) for k, v in dict(counter).items()}
-
-# Convert optimal zones (normalized effectiveness scores)
-optimal_zones_dict = {}
-for pitch_type, zones in optimal_zones_by_pitch.items():
-    optimal_zones_dict[pitch_type] = {str(k): float(v) for k, v in zones.items()}
-
-# Convert fallback patterns
-count_patterns_dict = {}
-for count_key, pitches in count_patterns.items():
-    count_patterns_dict[count_key] = {k: int(v) for k, v in dict(pitches).items()}
-
-matchup_patterns_dict = {}
-for matchup_key, pitches in matchup_patterns.items():
-    matchup_patterns_dict[matchup_key] = {k: int(v) for k, v in dict(pitches).items()}
-
-# Save model files
-print("\nSaving model files...")
-
-# Save encoders
-encoders = {
-    'pitch_types': [str(x) for x in le_pitch.classes_.tolist()],
-    'descriptions': [str(x) for x in le_desc.classes_.tolist()],
-    'pitch_encoder': {str(k): int(v) for k, v in zip(le_pitch.classes_, le_pitch.transform(le_pitch.classes_))},
-    'desc_encoder': {str(k): int(v) for k, v in zip(le_desc.classes_, le_desc.transform(le_desc.classes_))},
-    'pitch_frequencies': {str(k): float(v) for k, v in pitch_type_freq.items()}
+PITCH_TYPES = ["FF", "SI", "FC", "SL", "CU", "CH", "FS", "ST", "KC", "SV"]
+ZONE_DESCS = {
+    1: "Top-Left (Strike)",
+    2: "Top-Center (Strike)",
+    3: "Top-Right (Strike)",
+    4: "Middle-Left (Strike)",
+    5: "Middle-Center (Strike)",
+    6: "Middle-Right (Strike)",
+    7: "Bottom-Left (Strike)",
+    8: "Bottom-Center (Strike)",
+    9: "Bottom-Right (Strike)",
+    10: "High-Left (Ball)",
+    11: "High-Left-Center (Ball)",
+    12: "High-Center (Ball)",
+    13: "High-Right-Center (Ball)",
+    14: "High-Right (Ball)",
+    15: "Left-Top (Ball)",
+    16: "Right-Top (Ball)",
+    17: "Left-Middle (Ball)",
+    18: "Right-Middle (Ball)",
+    19: "Left-Bottom (Ball)",
+    20: "Right-Bottom (Ball)",
+    21: "Low-Left (Ball)",
+    22: "Low-Left-Center (Ball)",
+    23: "Low-Center (Ball)",
+    24: "Low-Right-Center (Ball)",
+    25: "Low-Right (Ball)",
 }
 
-# Ensure public directory exists
-os.makedirs('public', exist_ok=True)
 
-# Save as JSON for easy loading in serverless functions
-with open('public/model_data.json', 'w') as f:
-    json.dump({
-        'encoders': encoders,
-        'patterns': patterns_dict,
-        'first_pitch_patterns': first_pitch_dict,
-        'count_patterns': count_patterns_dict,
-        'matchup_patterns': matchup_patterns_dict,
-        'optimal_zones': optimal_zones_dict  # New: optimal zones by pitch type
-    }, f, indent=2)
+def plate_coords_to_zone(plate_x, plate_z, sz_top=3.5, sz_bot=1.5):
+    if pd.isna(plate_x) or pd.isna(plate_z):
+        return None
+    if pd.isna(sz_top) or pd.isna(sz_bot) or sz_top <= sz_bot:
+        sz_top, sz_bot = 3.5, 1.5
 
-print("Model saved to public/model_data.json")
-print(f"  - {len(encoders['pitch_types'])} pitch types")
-print(f"  - {len(patterns_dict):,} sequence patterns")
-print(f"  - {len(first_pitch_dict):,} first pitch patterns")
-print(f"  - {len(count_patterns_dict):,} count-based patterns")
-print(f"  - {len(optimal_zones_dict)} pitch types with optimal zones")
-print("\n" + "="*60)
-print("Training complete! Ready for Vercel deployment.")
-print("="*60)
+    sz_left, sz_right = -0.83, 0.83
+    in_x = sz_left <= plate_x <= sz_right
+    in_z = sz_bot <= plate_z <= sz_top
+
+    if in_x and in_z:
+        x_third = (sz_right - sz_left) / 3
+        z_third = (sz_top - sz_bot) / 3
+        col = 0 if plate_x < sz_left + x_third else (1 if plate_x < sz_left + 2 * x_third else 2)
+        row = 0 if plate_z > sz_bot + 2 * z_third else (1 if plate_z > sz_bot + z_third else 2)
+        return row * 3 + col + 1
+
+    if plate_z > sz_top:
+        if plate_x < sz_left:
+            return 10
+        if plate_x < sz_left + (sz_right - sz_left) / 3:
+            return 11
+        if plate_x < sz_left + 2 * (sz_right - sz_left) / 3:
+            return 12
+        if plate_x < sz_right:
+            return 13
+        return 14
+
+    if plate_z < sz_bot:
+        if plate_x < sz_left:
+            return 21
+        if plate_x < sz_left + (sz_right - sz_left) / 3:
+            return 22
+        if plate_x < sz_left + 2 * (sz_right - sz_left) / 3:
+            return 23
+        if plate_x < sz_right:
+            return 24
+        return 25
+
+    z_third = (sz_top - sz_bot) / 3
+    if plate_x < sz_left:
+        if plate_z > sz_bot + 2 * z_third:
+            return 15
+        if plate_z > sz_bot + z_third:
+            return 17
+        return 19
+    if plate_z > sz_bot + 2 * z_third:
+        return 16
+    if plate_z > sz_bot + z_third:
+        return 18
+    return 20
+
+
+def load_dataset() -> pd.DataFrame:
+    preferred = "pitch_training_data.parquet"
+    legacy = "strikeout_pitches_2019_2024.parquet"
+
+    if os.path.exists(preferred):
+        path = preferred
+    elif os.path.exists(legacy):
+        path = legacy
+        print(f"Using legacy dataset: {legacy}")
+        print("Tip: run `python collect_pitch_data.py --quick` for less selection-biased data.")
+    else:
+        raise FileNotFoundError(
+            "No training data found. Run: python collect_pitch_data.py --quick"
+        )
+
+    df = pd.read_parquet(path)
+    print(f"Loaded {len(df):,} rows from {path}")
+    return df
+
+
+def pitcher_success_label(row) -> int:
+    """
+    Prefer decisive pitcher wins over fouls.
+
+    Fouls were inflating middle-middle recommendations because they are common
+    and location-noisy. Focus on whiffs, called strikes, and true putaways.
+    """
+    desc = str(row.get("description") or "").lower()
+    events = str(row.get("events") or "").lower()
+    strikes = int(row.get("strikes") or 0)
+
+    # Only trust a precomputed label when pitch description is unavailable.
+    if (not desc or desc == "none") and "success" in getattr(row, "index", []):
+        if pd.notna(row["success"]):
+            return int(row["success"])
+
+    if desc in {
+        "swinging_strike",
+        "swinging_strike_blocked",
+        "called_strike",
+        "foul_tip",
+        "missed_bunt",
+    }:
+        return 1
+
+    # Only count the finishing pitch of a strikeout as success.
+    if strikes == 2 and "strikeout" in events:
+        return 1
+
+    launch = row.get("launch_speed")
+    if desc == "hit_into_play" and strikes == 2 and pd.notna(launch) and float(launch) < 80:
+        return 1
+    return 0
+
+
+def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
+    required = ["pitch_type", "description", "stand", "p_throws", "balls", "strikes", "pitch_number"]
+    df = df.dropna(subset=required).copy()
+    df = df[df["pitch_type"].isin(PITCH_TYPES)]
+
+    # Recompute zones with batter-specific strike zone when coordinates exist.
+    if {"plate_x", "plate_z"}.issubset(df.columns):
+        df["zone"] = df.apply(
+            lambda r: plate_coords_to_zone(
+                r["plate_x"],
+                r["plate_z"],
+                r["sz_top"] if "sz_top" in df.columns else 3.5,
+                r["sz_bot"] if "sz_bot" in df.columns else 1.5,
+            ),
+            axis=1,
+        )
+    df = df.dropna(subset=["zone"])
+    df["zone"] = df["zone"].astype(int)
+    df["balls"] = df["balls"].astype(int)
+    df["strikes"] = df["strikes"].astype(int)
+    df["pitch_number"] = pd.to_numeric(df["pitch_number"], errors="coerce").fillna(1).astype(int)
+    df["success"] = df.apply(pitcher_success_label, axis=1).astype(int)
+
+    sort_keys = [c for c in ["game_date", "pitcher", "at_bat_number", "pitch_number"] if c in df.columns]
+    df = df.sort_values(sort_keys).reset_index(drop=True)
+
+    group_cols = [c for c in ["game_date", "pitcher", "at_bat_number"] if c in df.columns]
+    if group_cols:
+        df["prev_pitch"] = df.groupby(group_cols)["pitch_type"].shift(1).fillna("FIRST")
+    else:
+        df["prev_pitch"] = "FIRST"
+
+    pitch_map = {p: i for i, p in enumerate(PITCH_TYPES)}
+    prev_values = ["FIRST"] + PITCH_TYPES
+    prev_map = {p: i for i, p in enumerate(prev_values)}
+
+    df["pitch_enc"] = df["pitch_type"].map(pitch_map)
+    df["prev_enc"] = df["prev_pitch"].map(prev_map).fillna(0).astype(int)
+    df["stand_enc"] = (df["stand"] == "L").astype(int)
+    df["throws_enc"] = (df["p_throws"] == "L").astype(int)
+    df["ahead"] = (df["strikes"] > df["balls"]).astype(int)
+    df["behind"] = (df["balls"] > df["strikes"]).astype(int)
+    df["two_strike"] = (df["strikes"] == 2).astype(int)
+    df["full_count"] = ((df["balls"] == 3) & (df["strikes"] == 2)).astype(int)
+    df["in_zone"] = (df["zone"] <= 9).astype(int)
+
+    if "release_speed" in df.columns:
+        df["velo"] = pd.to_numeric(df["release_speed"], errors="coerce")
+        df["velo"] = df["velo"].fillna(df["velo"].median())
+    else:
+        df["velo"] = 90.0
+
+    df = df.dropna(subset=["pitch_enc"])
+    return df
+
+
+FEATURE_COLS = [
+    "balls",
+    "strikes",
+    "pitch_number",
+    "stand_enc",
+    "throws_enc",
+    "pitch_enc",
+    "prev_enc",
+    "zone",
+    "ahead",
+    "behind",
+    "two_strike",
+    "full_count",
+    "in_zone",
+    "velo",
+]
+
+
+def coaching_rationale(pitch_type: str, zone: int, balls: int, strikes: int) -> str:
+    family = {
+        "FF": "4-seam",
+        "SI": "sinker",
+        "FC": "cutter",
+        "SL": "slider",
+        "ST": "sweeper",
+        "CU": "curve",
+        "KC": "knuckle-curve",
+        "CH": "changeup",
+        "FS": "splitter",
+        "SV": "slurve",
+    }.get(pitch_type, pitch_type)
+
+    loc = ZONE_DESCS.get(zone, f"Zone {zone}").split(" (")[0].lower()
+
+    if strikes == 2:
+        return f"Put-away {family} {loc} - expand or finish the at-bat"
+    if balls > strikes:
+        return f"Get-back-in {family} {loc} - prioritize a competitive strike"
+    if balls == 0 and strikes == 0:
+        return f"First-pitch {family} {loc} - set the tone early"
+    if strikes > balls:
+        return f"Attack-count {family} {loc} - stay aggressive while ahead"
+    return f"Balance-count {family} {loc} - keep the hitter guessing"
+
+
+def build_recommendation_table(model, df: pd.DataFrame, top_k: int = 6) -> dict:
+    """Score pitch/zone candidates for common game states using the trained model."""
+    pitch_map = {p: i for i, p in enumerate(PITCH_TYPES)}
+    prev_values = ["FIRST"] + PITCH_TYPES
+    prev_map = {p: i for i, p in enumerate(prev_values)}
+
+    # Strike zone + high-value chase targets (keeps export fast/small).
+    candidate_zones = list(range(1, 10)) + [11, 12, 13, 14, 15, 16, 19, 20, 22, 23, 24]
+    velo_priors = df.groupby("pitch_type")["velo"].median().to_dict()
+
+    contexts = (
+        df.groupby(["stand", "p_throws", "balls", "strikes", "prev_pitch"])
+        .size()
+        .reset_index(name="n")
+    )
+    contexts = contexts[contexts["n"] >= 40].copy()
+    print(f"Building recommendation grid for {len(contexts):,} contexts...")
+
+    # Build one big candidate matrix, score once, then split by context.
+    records = []
+    meta = []
+    for _, ctx in contexts.iterrows():
+        stand = ctx["stand"]
+        throws = ctx["p_throws"]
+        balls = int(ctx["balls"])
+        strikes = int(ctx["strikes"])
+        prev = ctx["prev_pitch"]
+        key = f"{stand}-{throws}|{balls}-{strikes}|{prev}"
+        for pitch in PITCH_TYPES:
+            for zone in candidate_zones:
+                records.append(
+                    {
+                        "balls": balls,
+                        "strikes": strikes,
+                        "pitch_number": min(balls + strikes + 1, 8),
+                        "stand_enc": 1 if stand == "L" else 0,
+                        "throws_enc": 1 if throws == "L" else 0,
+                        "pitch_enc": pitch_map[pitch],
+                        "prev_enc": prev_map.get(prev, 0),
+                        "zone": zone,
+                        "ahead": 1 if strikes > balls else 0,
+                        "behind": 1 if balls > strikes else 0,
+                        "two_strike": 1 if strikes == 2 else 0,
+                        "full_count": 1 if balls == 3 and strikes == 2 else 0,
+                        "in_zone": 1 if zone <= 9 else 0,
+                        "velo": float(velo_priors.get(pitch, 90.0)),
+                    }
+                )
+                meta.append((key, pitch, zone, balls, strikes))
+
+    if not records:
+        return {}
+
+    print(f"Scoring {len(records):,} pitch/zone candidates...")
+    scores = model.predict_proba(pd.DataFrame(records)[FEATURE_COLS])[:, 1]
+
+    grouped = {}
+    for (key, pitch, zone, balls, strikes), score in zip(meta, scores):
+        grouped.setdefault(key, []).append((score, pitch, zone, balls, strikes))
+
+    table = {}
+    for key, rows in grouped.items():
+        rows.sort(reverse=True)
+        # Convert raw probabilities to relative ranks within the context so the
+        # UI shows useful spreads instead of every option near 98%.
+        max_score = max(score for score, *_ in rows) or 1.0
+        min_score = min(score for score, *_ in rows)
+        spread = max(max_score - min_score, 1e-6)
+
+        picks = []
+        used_pitches = set()
+        used_zones = set()
+        for score, pitch, zone, balls, strikes in rows:
+            if pitch in used_pitches and len(picks) < 4:
+                continue
+            if zone in used_zones and len(picks) < 4:
+                continue
+
+            relative = 0.35 + 0.55 * ((score - min_score) / spread)
+            picks.append(
+                {
+                    "pitch_type": pitch,
+                    "zone": int(zone),
+                    "zone_description": ZONE_DESCS.get(int(zone), f"Zone {zone}"),
+                    "confidence": round(float(relative), 4),
+                    "model_probability": round(float(score), 4),
+                    "rationale": coaching_rationale(pitch, int(zone), balls, strikes),
+                }
+            )
+            used_pitches.add(pitch)
+            used_zones.add(zone)
+            if len(picks) >= top_k:
+                break
+        table[key] = picks
+
+    return table
+
+
+def default_fallbacks() -> dict:
+    """Count-based coaching defaults used when a context is missing."""
+    return {
+        "behind": [
+            {"pitch_type": "FF", "zone": 5, "confidence": 0.42, "rationale": "Challenge fastball for a strike"},
+            {"pitch_type": "SI", "zone": 8, "confidence": 0.38, "rationale": "Sinker down for a get-me-over"},
+            {"pitch_type": "FC", "zone": 6, "confidence": 0.35, "rationale": "Cutter glove-side strike"},
+        ],
+        "ahead": [
+            {"pitch_type": "SL", "zone": 14, "confidence": 0.45, "rationale": "Slider expand off the plate"},
+            {"pitch_type": "CH", "zone": 23, "confidence": 0.41, "rationale": "Changeup tunnel below the zone"},
+            {"pitch_type": "CU", "zone": 9, "confidence": 0.39, "rationale": "Curve at the bottom rail"},
+        ],
+        "even": [
+            {"pitch_type": "FF", "zone": 2, "confidence": 0.40, "rationale": "Elevated heater to steal a strike"},
+            {"pitch_type": "SL", "zone": 6, "confidence": 0.37, "rationale": "Slider backdoor / front door"},
+            {"pitch_type": "CH", "zone": 8, "confidence": 0.35, "rationale": "Changeup for timing disrupt"},
+        ],
+    }
+
+
+def main():
+    print("=" * 60)
+    print("TRAINING BULLGURU MODEL")
+    print("HistGradientBoosting on Statcast outcomes")
+    print("=" * 60)
+
+    raw = load_dataset()
+    df = prepare_frame(raw)
+    print(f"Usable rows: {len(df):,}")
+    print(f"Positive outcome rate: {df['success'].mean() * 100:.1f}%")
+
+    X = df[FEATURE_COLS]
+    y = df["success"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    model = HistGradientBoostingClassifier(
+        max_depth=6,
+        learning_rate=0.08,
+        max_iter=250,
+        min_samples_leaf=40,
+        l2_regularization=0.1,
+        random_state=42,
+    )
+    print("\nFitting HistGradientBoostingClassifier...")
+    model.fit(X_train, y_train)
+
+    proba = model.predict_proba(X_test)[:, 1]
+    preds = (proba >= 0.5).astype(int)
+    acc = float(accuracy_score(y_test, preds))
+    try:
+        auc = float(roc_auc_score(y_test, proba))
+    except ValueError:
+        auc = None
+
+    print(f"Holdout accuracy: {acc:.3f}")
+    if auc is not None:
+        print(f"Holdout ROC-AUC:  {auc:.3f}")
+
+    # Permutation-style importance proxy via column shuffle correlation with score.
+    base = model.predict_proba(X_test)[:, 1]
+    importances = {}
+    rng = np.random.default_rng(42)
+    for col in FEATURE_COLS:
+        Xp = X_test.copy()
+        Xp[col] = rng.permutation(Xp[col].values)
+        degraded = model.predict_proba(Xp)[:, 1]
+        importances[col] = float(np.mean(np.abs(base - degraded)))
+
+    rec_table = build_recommendation_table(model, df)
+
+    # Empirical first-pitch and count aggregates as secondary signals.
+    first = df[df["prev_pitch"] == "FIRST"].copy()
+    first["combo"] = first["pitch_type"] + "-" + first["zone"].astype(str)
+    first["ctx"] = (
+        first["stand"].astype(str)
+        + "-"
+        + first["p_throws"].astype(str)
+        + "|"
+        + first["balls"].astype(str)
+        + "-"
+        + first["strikes"].astype(str)
+    )
+    first_pitch_patterns = (
+        first.groupby(["ctx", "combo"])["success"].sum().astype(int).unstack(fill_value=0).to_dict(orient="index")
+    )
+
+    count_df = df.copy()
+    count_df["combo"] = count_df["pitch_type"] + "-" + count_df["zone"].astype(str)
+    count_df["ctx"] = count_df["balls"].astype(str) + "-" + count_df["strikes"].astype(str)
+    count_patterns = (
+        count_df.groupby(["ctx", "combo"])["success"].sum().astype(int).unstack(fill_value=0).to_dict(orient="index")
+    )
+
+    os.makedirs("public", exist_ok=True)
+    payload = {
+        "version": 2,
+        "model_type": "HistGradientBoostingClassifier",
+        "trained_on": {
+            "rows": int(len(df)),
+            "positive_rate": round(float(df["success"].mean()), 4),
+            "pitch_types": PITCH_TYPES,
+            "date_min": str(df["game_date"].min()) if "game_date" in df.columns else None,
+            "date_max": str(df["game_date"].max()) if "game_date" in df.columns else None,
+        },
+        "metrics": {
+            "holdout_accuracy": round(acc, 4),
+            "holdout_roc_auc": round(auc, 4) if auc is not None else None,
+            "train_rows": int(len(X_train)),
+            "test_rows": int(len(X_test)),
+        },
+        "feature_importance": {k: round(v, 5) for k, v in sorted(importances.items(), key=lambda x: -x[1])},
+        "encoders": {
+            "pitch_types": PITCH_TYPES,
+            "feature_columns": FEATURE_COLS,
+        },
+        "recommendations": rec_table,
+        "first_pitch_patterns": first_pitch_patterns,
+        "count_patterns": count_patterns,
+        "fallbacks": default_fallbacks(),
+        "zone_descriptions": {str(k): v for k, v in ZONE_DESCS.items()},
+    }
+
+    out_path = os.path.join("public", "model_data.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+
+    size_mb = os.path.getsize(out_path) / (1024 * 1024)
+    print(f"\nSaved model -> {out_path} ({size_mb:.2f} MB)")
+    print(f"Contexts exported: {len(rec_table):,}")
+    print("=" * 60)
+    print("Training complete.")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

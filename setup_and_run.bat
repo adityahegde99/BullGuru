@@ -1,6 +1,6 @@
 @echo off
 echo ========================================
-echo Bullpen Trainer Setup
+echo BullGuru Setup
 echo ========================================
 echo.
 
@@ -34,4 +34,3 @@ echo.
 npm run dev
 
 pause
-
