@@ -10,7 +10,10 @@ const PITCH_TYPES = [
   { code: 'CU', name: 'Curve', color: '#ff6ad5' },
   { code: 'KC', name: 'Knuckle Curve', color: '#e85d8c' },
   { code: 'CH', name: 'Changeup', color: '#3dff9a' },
-  { code: 'FS', name: 'Splitter', color: '#2dd4bf' }
+  { code: 'FS', name: 'Splitter', color: '#2dd4bf' },
+  { code: 'SV', name: 'Slurve', color: '#f472b6' },
+  { code: 'KN', name: 'Knuckleball', color: '#c084fc' },
+  { code: 'FO', name: 'Forkball', color: '#67e8f9' }
 ];
 
 const RESULTS = [
@@ -55,13 +58,26 @@ export default function Home() {
   const [modelInfo, setModelInfo] = useState(null);
   const [toast, setToast] = useState(null);
   const [stats, setStats] = useState({ pitches: 0, strikeouts: 0, walks: 0, inPlay: 0 });
+  const [minConfidence, setMinConfidence] = useState(0.2);
+  const [autoLoadTopLook, setAutoLoadTopLook] = useState(true);
 
-  const recommendedZones = useMemo(
-    () => new Set(recommendations.map((r) => r.zone)),
-    [recommendations]
+  const visibleRecommendations = useMemo(
+    () => recommendations.filter((r) => Number(r.confidence || 0) >= minConfidence),
+    [recommendations, minConfidence]
   );
 
-  const topRec = recommendations[0];
+  const recommendedZones = useMemo(
+    () => new Set(visibleRecommendations.map((r) => r.zone)),
+    [visibleRecommendations]
+  );
+
+  const topRec = visibleRecommendations[0] || recommendations[0];
+
+  const applyArsenalPreset = (preset) => {
+    if (preset === 'power') setPitchInventory(['FF', 'SI', 'FC', 'SL', 'ST']);
+    if (preset === 'offspeed') setPitchInventory(['SL', 'CU', 'CH', 'FS', 'KC', 'SV']);
+    if (preset === 'mixed') setPitchInventory(['FF', 'FC', 'SL', 'CH', 'FS', 'KC', 'SV', 'KN', 'FO']);
+  };
 
   const togglePitchInventory = (pitchCode) => {
     setPitchInventory((prev) => {
@@ -168,10 +184,16 @@ export default function Home() {
       } else {
         setCount(data.count);
         setRecommendations(data.recommendations || []);
+        if (autoLoadTopLook && data.recommendations?.length) {
+          setSelectedPitch(data.recommendations[0].pitch_type);
+          setSelectedZone(data.recommendations[0].zone);
+        }
       }
 
-      setSelectedPitch('');
-      setSelectedZone(null);
+      if (!autoLoadTopLook) {
+        setSelectedPitch('');
+        setSelectedZone(null);
+      }
       setResult('');
     } catch (error) {
       console.error(error);
@@ -243,6 +265,11 @@ export default function Home() {
               </div>
 
               <label className="inventory-label">Pitch Arsenal</label>
+              <div className="preset-row">
+                <button type="button" className="ghost-btn" onClick={() => applyArsenalPreset('power')}>Power</button>
+                <button type="button" className="ghost-btn" onClick={() => applyArsenalPreset('offspeed')}>Offspeed</button>
+                <button type="button" className="ghost-btn" onClick={() => applyArsenalPreset('mixed')}>Mixed+</button>
+              </div>
               <div className="pitch-grid">
                 {PITCH_TYPES.map((pitch) => {
                   const on = pitchInventory.includes(pitch.code);
@@ -329,8 +356,30 @@ export default function Home() {
               </div>
             )}
 
+            <div className="confidence-control">
+              <label htmlFor="confidence-filter">
+                Min confidence: {Math.round(minConfidence * 100)}%
+              </label>
+              <input
+                id="confidence-filter"
+                type="range"
+                min="0.05"
+                max="0.8"
+                step="0.05"
+                value={minConfidence}
+                onChange={(e) => setMinConfidence(Number(e.target.value))}
+              />
+              <button
+                type="button"
+                className={`ghost-btn auto-load ${autoLoadTopLook ? 'enabled' : ''}`}
+                onClick={() => setAutoLoadTopLook((v) => !v)}
+              >
+                {autoLoadTopLook ? 'Auto-load primary look: ON' : 'Auto-load primary look: OFF'}
+              </button>
+            </div>
+
             <div className="rec-list">
-              {recommendations.map((rec, idx) => (
+              {(visibleRecommendations.length ? visibleRecommendations : recommendations).map((rec, idx) => (
                 <button
                   key={`${rec.pitch_type}-${rec.zone}-${idx}`}
                   className={`rec-item ${idx === 0 ? 'primary' : ''}`}
@@ -601,6 +650,13 @@ function StyleTag() {
         margin: 10px 0 20px;
       }
 
+      .preset-row {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+
       .pitch-chip {
         display: flex;
         flex-direction: column;
@@ -777,6 +833,34 @@ function StyleTag() {
         display: flex;
         flex-direction: column;
         gap: 8px;
+      }
+
+      .confidence-control {
+        margin-bottom: 10px;
+      }
+
+      .confidence-control label {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.82rem;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+
+      .confidence-control input {
+        width: 100%;
+      }
+
+      .auto-load {
+        margin-top: 8px;
+        width: 100%;
+        font-size: 0.82rem;
+        padding: 10px;
+      }
+
+      .auto-load.enabled {
+        border-color: rgba(61, 255, 154, 0.5);
+        color: var(--accent);
       }
 
       .rec-item {

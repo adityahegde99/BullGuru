@@ -8,6 +8,8 @@ AI bullpen coaching app for pitchers and coaches. Recommends the next **pitch ty
 - **Outcome-aware labels** (whiff / called strike / putaway / weak contact) instead of strikeout-only bias
 - **Batter-specific strike zones** using `sz_top` / `sz_bot`
 - **HistGradientBoostingClassifier** trained on count, matchup, previous pitch, and location features
+- **Balanced pitch-mix training set** to reduce common-pitch dominance in recommendations
+- **Richer location features** (zone + edge intent + horizontal/vertical bins)
 - **Coach-facing UI** with call sheet, zone board, arsenal setup, and session stats
 
 ## Quick start
@@ -23,6 +25,9 @@ python collect_pitch_data.py --quick
 
 # Or a broader competitive-pitch sample
 python collect_pitch_data.py --start 2024-06-01 --end 2024-09-30
+
+# Production-focused collection with pitch-type balancing
+python collect_pitch_data.py --start 2022-04-01 --end 2024-09-30 --min-pitch-samples 1500 --max-rows-per-pitch 120000
 ```
 
 If you skip collection, training falls back to `strikeout_pitches_2019_2024.parquet`.

@@ -16,6 +16,7 @@ import time
 import warnings
 from datetime import date, timedelta
 
+import certifi
 import pandas as pd
 from pybaseball import cache, statcast
 
@@ -145,9 +146,10 @@ def pitcher_success_label(row) -> int:
     return 0
 
 
-def fetch_range(start: date, end: date, chunk_days: int = 7) -> pd.DataFrame:
+def fetch_range(start: date, end: date, chunk_days: int = 7, max_consecutive_errors: int = 20) -> pd.DataFrame:
     frames = []
     current = start
+    consecutive_errors = 0
     while current <= end:
         chunk_end = min(current + timedelta(days=chunk_days - 1), end)
         label = f"{current} -> {chunk_end}"
@@ -157,10 +159,18 @@ def fetch_range(start: date, end: date, chunk_days: int = 7) -> pd.DataFrame:
             if chunk is not None and len(chunk) > 0:
                 frames.append(chunk)
                 print(f"    + {len(chunk):,} pitches")
+                consecutive_errors = 0
             else:
                 print("    (no rows)")
+                consecutive_errors = 0
         except Exception as exc:
+            consecutive_errors += 1
             print(f"    ! error: {exc}")
+            if consecutive_errors >= max_consecutive_errors:
+                raise RuntimeError(
+                    f"Aborting after {consecutive_errors} consecutive fetch failures. "
+                    "Likely HTTPS certificate trust issue."
+                ) from exc
         current = chunk_end + timedelta(days=1)
         time.sleep(1)
     if not frames:
@@ -207,11 +217,55 @@ def parse_args():
         default="pitch_training_data.parquet",
         help="Output parquet path",
     )
+    parser.add_argument(
+        "--min-pitch-samples",
+        type=int,
+        default=1500,
+        help="Minimum samples required for a pitch type to remain in the dataset",
+    )
+    parser.add_argument(
+        "--max-rows-per-pitch",
+        type=int,
+        default=120000,
+        help="Cap rows per pitch type to reduce extreme class imbalance",
+    )
+    parser.add_argument(
+        "--max-consecutive-errors",
+        type=int,
+        default=20,
+        help="Stop collection early after this many consecutive fetch failures",
+    )
     return parser.parse_args()
+
+
+def balance_pitch_mix(df: pd.DataFrame, min_pitch_samples: int, max_rows_per_pitch: int) -> pd.DataFrame:
+    pitch_counts = df["pitch_type"].value_counts()
+    keep = pitch_counts[pitch_counts >= min_pitch_samples].index.tolist()
+    filtered = df[df["pitch_type"].isin(keep)].copy()
+
+    if filtered.empty:
+        raise ValueError(
+            "No pitch types met the minimum sample threshold. "
+            "Lower --min-pitch-samples or collect more data."
+        )
+
+    balanced_frames = []
+    for pitch_type, group in filtered.groupby("pitch_type", sort=False):
+        if len(group) > max_rows_per_pitch:
+            group = group.sample(n=max_rows_per_pitch, random_state=42)
+        balanced_frames.append(group)
+
+    balanced = pd.concat(balanced_frames, ignore_index=True)
+    return balanced.sort_values(
+        [c for c in ["game_pk", "game_date", "pitcher", "at_bat_number", "pitch_number"] if c in balanced.columns]
+    ).reset_index(drop=True)
 
 
 def main():
     args = parse_args()
+    # Force requests/urllib to use a known-good CA bundle.
+    os.environ["SSL_CERT_FILE"] = certifi.where()
+    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
     if args.start and args.end:
         start = date.fromisoformat(args.start)
@@ -232,12 +286,21 @@ def main():
     print("Source: MLB Statcast (pybaseball)")
     print("Label: pitcher-favorable outcomes (whiff / called K / weak contact)\n")
 
-    raw = fetch_range(start, end)
+    raw = fetch_range(
+        start,
+        end,
+        max_consecutive_errors=max(3, int(args.max_consecutive_errors)),
+    )
     if raw.empty:
         raise SystemExit("No Statcast data collected. Check network / pybaseball setup.")
 
     print(f"\nRaw pitches: {len(raw):,}")
     df = build_dataset(raw)
+    df = balance_pitch_mix(
+        df,
+        min_pitch_samples=max(100, int(args.min_pitch_samples)),
+        max_rows_per_pitch=max(1000, int(args.max_rows_per_pitch)),
+    )
     print(f"Training rows: {len(df):,}")
     print(f"Success rate: {df['success'].mean() * 100:.1f}%")
     print("\nPitch mix:")

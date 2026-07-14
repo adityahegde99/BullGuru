@@ -20,7 +20,7 @@ from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 
 
-PITCH_TYPES = ["FF", "SI", "FC", "SL", "CU", "CH", "FS", "ST", "KC", "SV"]
+PITCH_TYPES = ["FF", "SI", "FC", "SL", "CU", "CH", "FS", "ST", "KC", "SV", "KN", "FO"]
 ZONE_DESCS = {
     1: "Top-Left (Strike)",
     2: "Top-Center (Strike)",
@@ -210,6 +210,30 @@ def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["velo"] = 90.0
 
+    if {"plate_x", "plate_z"}.issubset(df.columns):
+        px = pd.to_numeric(df["plate_x"], errors="coerce").fillna(0.0)
+        pz = pd.to_numeric(df["plate_z"], errors="coerce").fillna(2.5)
+        top = pd.to_numeric(df.get("sz_top", 3.5), errors="coerce").fillna(3.5)
+        bot = pd.to_numeric(df.get("sz_bot", 1.5), errors="coerce").fillna(1.5)
+        span = (top - bot).replace(0, 2.0)
+        rel_z = ((pz - bot) / span).clip(-0.5, 1.5)
+
+        df["plate_x"] = px.clip(-2.0, 2.0)
+        df["rel_z"] = rel_z
+        df["x_bin"] = pd.cut(df["plate_x"], bins=[-10, -0.95, -0.45, 0.45, 0.95, 10], labels=False).astype(int)
+        df["z_bin"] = pd.cut(df["rel_z"], bins=[-10, -0.05, 0.25, 0.75, 1.05, 10], labels=False).astype(int)
+        df["edge_glove"] = (df["plate_x"] <= -0.75).astype(int)
+        df["edge_arm"] = (df["plate_x"] >= 0.75).astype(int)
+        df["north_south"] = (df["rel_z"] > 0.7).astype(int)
+    else:
+        df["plate_x"] = 0.0
+        df["rel_z"] = 0.5
+        df["x_bin"] = 2
+        df["z_bin"] = 2
+        df["edge_glove"] = 0
+        df["edge_arm"] = 0
+        df["north_south"] = 0
+
     df = df.dropna(subset=["pitch_enc"])
     return df
 
@@ -229,6 +253,13 @@ FEATURE_COLS = [
     "full_count",
     "in_zone",
     "velo",
+    "plate_x",
+    "rel_z",
+    "x_bin",
+    "z_bin",
+    "edge_glove",
+    "edge_arm",
+    "north_south",
 ]
 
 
@@ -265,9 +296,14 @@ def build_recommendation_table(model, df: pd.DataFrame, top_k: int = 6) -> dict:
     prev_values = ["FIRST"] + PITCH_TYPES
     prev_map = {p: i for i, p in enumerate(prev_values)}
 
-    # Strike zone + high-value chase targets (keeps export fast/small).
-    candidate_zones = list(range(1, 10)) + [11, 12, 13, 14, 15, 16, 19, 20, 22, 23, 24]
+    # Full 25-zone board keeps recommendations varied by location intent.
+    candidate_zones = list(range(1, 26))
     velo_priors = df.groupby("pitch_type")["velo"].median().to_dict()
+    zone_loc_priors = (
+        df.groupby("zone")[["plate_x", "rel_z", "x_bin", "z_bin", "edge_glove", "edge_arm", "north_south"]]
+        .median()
+        .to_dict("index")
+    )
 
     contexts = (
         df.groupby(["stand", "p_throws", "balls", "strikes", "prev_pitch"])
@@ -290,6 +326,8 @@ def build_recommendation_table(model, df: pd.DataFrame, top_k: int = 6) -> dict:
         for pitch in PITCH_TYPES:
             for zone in candidate_zones:
                 records.append(
+                    # Use empirical location priors for each zone so model can score
+                    # richer location features, not zone id only.
                     {
                         "balls": balls,
                         "strikes": strikes,
@@ -305,6 +343,13 @@ def build_recommendation_table(model, df: pd.DataFrame, top_k: int = 6) -> dict:
                         "full_count": 1 if balls == 3 and strikes == 2 else 0,
                         "in_zone": 1 if zone <= 9 else 0,
                         "velo": float(velo_priors.get(pitch, 90.0)),
+                        "plate_x": float(zone_loc_priors.get(zone, {}).get("plate_x", 0.0)),
+                        "rel_z": float(zone_loc_priors.get(zone, {}).get("rel_z", 0.5)),
+                        "x_bin": int(zone_loc_priors.get(zone, {}).get("x_bin", 2)),
+                        "z_bin": int(zone_loc_priors.get(zone, {}).get("z_bin", 2)),
+                        "edge_glove": int(zone_loc_priors.get(zone, {}).get("edge_glove", 0)),
+                        "edge_arm": int(zone_loc_priors.get(zone, {}).get("edge_arm", 0)),
+                        "north_south": int(zone_loc_priors.get(zone, {}).get("north_south", 0)),
                     }
                 )
                 meta.append((key, pitch, zone, balls, strikes))
@@ -364,16 +409,19 @@ def default_fallbacks() -> dict:
             {"pitch_type": "FF", "zone": 5, "confidence": 0.42, "rationale": "Challenge fastball for a strike"},
             {"pitch_type": "SI", "zone": 8, "confidence": 0.38, "rationale": "Sinker down for a get-me-over"},
             {"pitch_type": "FC", "zone": 6, "confidence": 0.35, "rationale": "Cutter glove-side strike"},
+            {"pitch_type": "KN", "zone": 4, "confidence": 0.33, "rationale": "Steal a surprise knuckle strike"},
         ],
         "ahead": [
             {"pitch_type": "SL", "zone": 14, "confidence": 0.45, "rationale": "Slider expand off the plate"},
             {"pitch_type": "CH", "zone": 23, "confidence": 0.41, "rationale": "Changeup tunnel below the zone"},
             {"pitch_type": "CU", "zone": 9, "confidence": 0.39, "rationale": "Curve at the bottom rail"},
+            {"pitch_type": "FO", "zone": 24, "confidence": 0.36, "rationale": "Forkball chase under the barrel"},
         ],
         "even": [
             {"pitch_type": "FF", "zone": 2, "confidence": 0.40, "rationale": "Elevated heater to steal a strike"},
             {"pitch_type": "SL", "zone": 6, "confidence": 0.37, "rationale": "Slider backdoor / front door"},
             {"pitch_type": "CH", "zone": 8, "confidence": 0.35, "rationale": "Changeup for timing disrupt"},
+            {"pitch_type": "SV", "zone": 13, "confidence": 0.34, "rationale": "Slurve shape change to alter eye level"},
         ],
     }
 
