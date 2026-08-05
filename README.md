@@ -2,7 +2,7 @@
 
 AI bullpen coaching app for pitchers and coaches. Recommends the next **pitch type + location** from MLB Statcast outcomes, then runs as a clean web session board you can demo live.
 
-<img width="1280" height="570" alt="MealOptimizer1" src="https://github.com/user-attachments/assets/58d2be65-7a51-429d-b5d4-8ba93d775ad0" />
+<img width="1280" height="590" alt="BullGuru1" src="https://github.com/user-attachments/assets/58a12b6b-ed00-4c66-a7d3-96a088adda49" />
 First choose the initial setup of the match up. This includes your dexterity, the batter's handness, and all the pitches that you can throw. 
 
 <img width="1268" height="591" alt="BullGuru2" src="https://github.com/user-attachments/assets/415b1db5-cb3f-4d7b-8e16-8368f3a26a4e" />
