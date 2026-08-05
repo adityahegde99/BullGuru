@@ -3,12 +3,11 @@
 AI bullpen coaching app for pitchers and coaches. Recommends the next **pitch type + location** from MLB Statcast outcomes, then runs as a clean web session board you can demo live.
 
 <img width="1280" height="590" alt="BullGuru1" src="https://github.com/user-attachments/assets/58a12b6b-ed00-4c66-a7d3-96a088adda49" />
-First choose the initial setup of the match up. This includes your dexterity, the batter's handness, and all the pitches that you can throw. 
+First, set up the match. Choose your throwing hand, the batter's side, and your pitch list.
 
 <img width="1268" height="591" alt="BullGuru2" src="https://github.com/user-attachments/assets/415b1db5-cb3f-4d7b-8e16-8368f3a26a4e" />
-This is the interface for the atbat itself. The right has the pitch the model thinks you should throw. Then based on what you throw you input what pitch you throw, where you actually ended up throwing, and what the real-life outcome of the pitch was. Then the scoreboard updates and the top with the count and the recommendations change based on what just happened with your previous pitch.
-
-
+This is the main at-bat interface.
+On the left, the model suggests your next pitch. Once you throw, input your pitch type, its actual location, and the real-life outcome. The scoreboard at the top will instantly update the count and refresh your next recommendation.
 
 
 ## Why this project stands out
