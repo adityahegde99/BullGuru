@@ -7,7 +7,7 @@ First, set up the match. Choose your throwing hand, the batter's side, and your 
 
 <img width="1268" height="591" alt="BullGuru2" src="https://github.com/user-attachments/assets/415b1db5-cb3f-4d7b-8e16-8368f3a26a4e" />
 This is the main at-bat interface.
-On the left, the model suggests your next pitch. Once you throw, input your pitch type, its actual location, and the real-life outcome. The scoreboard at the top will instantly update the count and refresh your next recommendation.
+On the left, the model suggests your next pitch. Once you throw, input your pitch type, its actual location, and the real-life outcome. The scoreboard at the top will instantly update the count and the pitch dashboard will refresh with your next recommendations.
 
 
 ## Why this project stands out
